@@ -7,9 +7,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <aio.h>
 #include <signal.h>
-#include <fcntl.h>
-#include <sys/file.h>
 #include <time.h>
 
 #define SOCKET_PATH "task32.sock"
@@ -22,7 +21,6 @@
 #define RUN_TIMEOUT 20
 
 volatile sig_atomic_t stop = 0;
-volatile sig_atomic_t io_ready = 0;
 
 int writeAll(int fd, const char *text, size_t length){
     ssize_t n = 0;
@@ -50,62 +48,43 @@ int writeAll(int fd, const char *text, size_t length){
 }
 
 void handleSignal(int sig){
-    if(sig == SIGIO)
-        io_ready = 1;
-    else if(sig == SIGINT || sig == SIGTERM || sig == SIGALRM)
-        stop = 1;
+    (void)sig;
+    stop = 1;
 }
 
-int setAsync(int fd){
-    int flags = fcntl(fd, F_GETFL, 0);
+void cancelPending(struct aiocb *requests, const struct aiocb **pending){
+    for(int i=0; i < MAX_CLIENTS; i++){
+        if(pending[i] == NULL)
+            continue;
 
-    if(flags == -1)
-        return -1;
+        shutdown(requests[i].aio_fildes, SHUT_RDWR);
 
-    if(fcntl(fd, F_SETOWN, getpid()) == -1)
-        return -1;
-
-    if(fcntl(fd, F_SETFL, flags | O_NONBLOCK | FASYNC) == -1)
-        return -1;
-
-    return 0;
-}
-
-int waitForIO(void){
-    sigset_t mask, waitmask, oldmask;
-
-    sigemptyset(&mask);
-
-    sigaddset(&mask, SIGIO);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    sigaddset(&mask, SIGALRM);
-
-    if(sigprocmask(SIG_BLOCK, &mask, &oldmask) == -1)
-        return -1;
-
-    waitmask = oldmask;
-
-    sigdelset(&waitmask, SIGIO);
-    sigdelset(&waitmask, SIGINT);
-    sigdelset(&waitmask, SIGTERM);
-    sigdelset(&waitmask, SIGALRM);
-
-    while(!io_ready && !stop){
-        if(sigsuspend(&waitmask) == -1 && errno != EINTR){
-            int saved_errno = errno;
-
-            sigprocmask(SIG_SETMASK, &oldmask, NULL);
-
-            errno = saved_errno;
-
-            return -1;
-        }
+        if(aio_cancel(requests[i].aio_fildes, &requests[i]) == -1)
+            perror("aio_cancel");
     }
 
-    io_ready = 0;
+    int error = 0;
 
-    return sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    for(int i=0; i < MAX_CLIENTS; i++){
+        if(pending[i] == NULL)
+            continue;
+        
+        error = aio_error(&requests[i]);
+
+        while(error == EINPROGRESS){
+            if(aio_suspend(&pending[i], 1, NULL) == -1 && errno != EINTR && errno != EAGAIN){
+                perror("aio_suspend cleanup");
+                break;
+            }
+
+            error = aio_error(&requests[i]);
+        }
+
+        if(error != EINPROGRESS && error != -1){
+            aio_return(&requests[i]);
+            pending[i] = NULL;
+        }
+    }
 }
 
 int serveClients(int server_fd, int *clients){
@@ -131,16 +110,24 @@ int serveClients(int server_fd, int *clients){
     }
     fflush(stdout);
 
+    static struct aiocb requests[MAX_CLIENTS];
+    static char buffers[MAX_CLIENTS][BLOCK_SIZE];
+    const struct aiocb *pending[MAX_CLIENTS];
+
+    for(int i=0; i < MAX_CLIENTS; i++)
+        pending[i] = NULL;
+
     for(int i=0; i < MAX_CLIENTS; i++){
-        if(setAsync(clients[i]) == -1){
-            perror("setAsync");
-            return 1;
-        }
+        requests[i].aio_fildes = clients[i];
+        requests[i].aio_buf = buffers[i];
+        requests[i].aio_nbytes = sizeof(buffers[i]);
+        requests[i].aio_offset = 0;
+        requests[i].aio_reqprio = 0;
+        requests[i].aio_sigevent.sigev_notify = SIGEV_NONE;
     }
 
-    io_ready = 1;
-
     struct timespec begin, end;
+    struct timespec timeout = {1, 0};
     char go = GO_BYTE;
 
     if(stop)
@@ -159,39 +146,61 @@ int serveClients(int server_fd, int *clients){
         }
     }
 
-    char buffer[BLOCK_SIZE];
-
-    size_t received[MAX_CLIENTS] = {0};
-    char symbols[MAX_CLIENTS] = {0};
-
+    int result = 0;
     size_t shown = 0;
     int remaining = MAX_CLIENTS;
+    size_t received[MAX_CLIENTS];
 
-    while(!stop && remaining > 0){
-        if(waitForIO() == -1){
-            perror("waitForIO");
-            return 1;
+    for(int i=0; i < MAX_CLIENTS; i++)
+        received[i] = 0;
+
+    for(int i=0; i < MAX_CLIENTS; i++){
+        if(aio_read(&requests[i]) == -1){
+            perror("aio_read");
+            result = 1;
+            break;
         }
 
-        int progress = 0;
+        pending[i] = &requests[i];
+    }
+
+    int error = 0;
+    ssize_t n = 0;
+
+    while(!stop && result == 0 && remaining > 0){
+        if(aio_suspend(pending, MAX_CLIENTS, &timeout) == -1){
+            if(errno != EINTR && errno != EAGAIN){
+                perror("aio_suspend");
+                result = 1;
+                break;
+            }
+        }
 
         for(int i=0; i < MAX_CLIENTS && !stop; i++){
-            if(clients[i] == -1)
+            if(pending[i] == NULL)
                 continue;
 
-            ssize_t n = read(clients[i], buffer, sizeof(buffer));
+            error = aio_error(&requests[i]);
 
-            if(n == -1){
-                if(errno == EINTR){
-                    progress = 1;
-                    continue;
-                }
+            if(error == EINPROGRESS)
+                continue;
 
-                if(errno == EAGAIN || errno == EWOULDBLOCK)
-                    continue;
+            if(error == -1){
+                perror("aio_error");
+                result = 1;
+                break;
+            }
 
-                perror("read");
-                return 1;
+            n = aio_return(&requests[i]);
+            pending[i] = NULL;
+
+            if(error != 0 || n == -1){
+                if(error != 0)
+                    errno = error;
+
+                perror("aio read result");
+                result = 1;
+                break;
             }
 
             if(n == 0){
@@ -201,23 +210,9 @@ int serveClients(int server_fd, int *clients){
                 continue;
             }
 
-            progress = 1;
-
-            if(received[i] == 0)
-                symbols[i] = buffer[0];
-
-            if((symbols[i] != 'x' && symbols[i] != 'y') || (size_t)n > SEND_BYTES - received[i]){
-                fprintf(stderr, "Client %d sent unexpected data\n", i + 1);
-                return 1;
-            }
-
             for(ssize_t j=0; j < n; j++){
-                if(buffer[j] != symbols[i]){
-                    fprintf(stderr, "Client %d sent unexpected data\n", i + 1);
-                    return 1;
-                }
 
-                char ch = (char)toupper((unsigned char)buffer[j]);
+                char ch = (char)toupper((unsigned char)buffers[i][j]);
 
                 putchar(ch);
 
@@ -228,14 +223,21 @@ int serveClients(int server_fd, int *clients){
             }
 
             received[i] += (size_t)n;
-        }
 
-        if(progress)
-            io_ready = 1;
+            if(aio_read(&requests[i]) == -1){
+                perror("aio_read");
+                result = 1;
+                break;
+            }
+
+            pending[i] = &requests[i];
+        }
     }
 
-    if(stop)
+    if(stop || result != 0){
+        cancelPending(requests, pending);
         return 1;
+    }
 
     if(fflush(stdout) == EOF){
         perror("fflush");
@@ -247,8 +249,8 @@ int serveClients(int server_fd, int *clients){
         return 1;
     }
 
-    if(received[0] != SEND_BYTES || received[1] != SEND_BYTES || symbols[0] == symbols[1]){
-        fprintf(stderr, "Expected one complete x stream and one complete y stream\n");
+    if(received[0] != SEND_BYTES || received[1] != SEND_BYTES){
+        fprintf(stderr, "Incorrect amount of received data\n");
         return 1;
     }
 
@@ -285,11 +287,6 @@ int main(void){
 
     if(sigaction(SIGALRM, &sa, NULL) == -1){
         perror("sigaction SIGALRM");
-        exit(1);
-    }
-
-    if(sigaction(SIGIO, &sa, NULL) == -1){
-        perror("sigaction SIGIO");
         exit(1);
     }
 
