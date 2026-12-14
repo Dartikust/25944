@@ -13,7 +13,7 @@
 
 #define SOCKET_PATH "task32.sock"
 #define GO_BYTE 'G'
-#define BLOCK_SIZE 4
+#define READ_SIZE 128
 #define SEND_BYTES 1200
 #define LINE_SIZE 40
 
@@ -111,7 +111,7 @@ int serveClients(int server_fd, int *clients){
     fflush(stdout);
 
     static struct aiocb requests[MAX_CLIENTS];
-    static char buffers[MAX_CLIENTS][BLOCK_SIZE];
+    static char buffers[MAX_CLIENTS][READ_SIZE];
     const struct aiocb *pending[MAX_CLIENTS];
 
     for(int i=0; i < MAX_CLIENTS; i++)
@@ -147,12 +147,10 @@ int serveClients(int server_fd, int *clients){
     }
 
     int result = 0;
+    char output[SEND_BYTES * MAX_CLIENTS];
     size_t shown = 0;
     int remaining = MAX_CLIENTS;
-    size_t received[MAX_CLIENTS];
-
-    for(int i=0; i < MAX_CLIENTS; i++)
-        received[i] = 0;
+    size_t received[MAX_CLIENTS] = {0};
 
     for(int i=0; i < MAX_CLIENTS; i++){
         if(aio_read(&requests[i]) == -1){
@@ -210,16 +208,15 @@ int serveClients(int server_fd, int *clients){
                 continue;
             }
 
+            if((size_t)n > SEND_BYTES - received[i]){
+                fprintf(stderr, "Client %d sent too much data\n", i + 1);
+                result = 1;
+                break;
+            }
+
             for(ssize_t j=0; j < n; j++){
-
-                char ch = (char)toupper((unsigned char)buffers[i][j]);
-
-                putchar(ch);
-
+                output[shown] = (char)toupper((unsigned char)buffers[i][j]);
                 shown++;
-
-                if(shown % LINE_SIZE == 0)
-                    putchar('\n');
             }
 
             received[i] += (size_t)n;
@@ -239,11 +236,6 @@ int serveClients(int server_fd, int *clients){
         return 1;
     }
 
-    if(fflush(stdout) == EOF){
-        perror("fflush");
-        return 1;
-    }
-
     if(clock_gettime(CLOCK_MONOTONIC, &end) == -1){
         perror("clock_gettime");
         return 1;
@@ -254,13 +246,25 @@ int serveClients(int server_fd, int *clients){
         return 1;
     }
 
+    for(size_t i=0; i < shown; i++){
+        putchar(output[i]);
+
+        if((i + 1) % LINE_SIZE == 0)
+            putchar('\n');
+    }
+
     for(int i=0; i < MAX_CLIENTS; i++)
         printf("Client %d disconnected\n", i + 1);
 
     double milliseconds = (double)(end.tv_sec - begin.tv_sec) * 1000.0 + (end.tv_nsec - begin.tv_nsec) / 1000000.0;
 
     printf("Time: %.3f ms\n", milliseconds);
-    
+
+    if(fflush(stdout) == EOF){
+        perror("fflush");
+        return 1;
+    }
+
     return 0;
 }
 
