@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,14 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#define SOCKET_PATH "./task30.sock"
+
+static void remove_socket_on_signal(int signal_number)
+{
+    unlink(SOCKET_PATH);
+    _exit(128 + signal_number);
+}
 
 static int wait_for_input(int client)
 {
@@ -104,7 +113,7 @@ int main(int argc, char *argv[])
 
     const struct sockaddr_un address = {
         .sun_family = AF_UNIX,
-        .sun_path = "./task30.sock"
+        .sun_path = SOCKET_PATH
     };
 
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -113,16 +122,38 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    if (bind(listener, (const struct sockaddr *)&address, sizeof address) == -1) {
-        perror("bind ./task30.sock");
+    sigset_t shutdown_signals;
+    sigemptyset(&shutdown_signals);
+    sigaddset(&shutdown_signals, SIGINT);
+    sigaddset(&shutdown_signals, SIGTERM);
+    sigset_t old_mask;
+
+    if (sigprocmask(SIG_BLOCK, &shutdown_signals, &old_mask) == -1) {
+        perror("sigprocmask");
         close(listener);
         return EXIT_FAILURE;
     }
 
+    if (bind(listener, (const struct sockaddr *)&address, sizeof address) == -1) {
+        perror("bind " SOCKET_PATH);
+        close(listener);
+        return EXIT_FAILURE;
+    }
+
+    struct sigaction action = {
+        .sa_handler = remove_socket_on_signal,
+        .sa_mask = shutdown_signals
+    };
     int result = EXIT_FAILURE;
-    if (listen(listener, 1) == -1) {
+    if (sigaction(SIGINT, &action, NULL) == -1 ||
+        sigaction(SIGTERM, &action, NULL) == -1) {
+        perror("sigaction");
+    } else if (sigprocmask(SIG_SETMASK, &old_mask, NULL) == -1) {
+        perror("sigprocmask");
+    } else if (listen(listener, 1) == -1) {
         perror("listen");
     } else {
+        fputs("Server ready\n", stderr);
         int client;
         do {
             client = accept(listener, NULL, NULL);
@@ -136,9 +167,13 @@ int main(int argc, char *argv[])
         }
     }
 
+    if (sigprocmask(SIG_BLOCK, &shutdown_signals, NULL) == -1) {
+        perror("sigprocmask");
+        result = EXIT_FAILURE;
+    }
     close(listener);
-    if (unlink(address.sun_path) == -1) {
-        perror("unlink ./task30.sock");
+    if (unlink(SOCKET_PATH) == -1) {
+        perror("unlink " SOCKET_PATH);
         return EXIT_FAILURE;
     }
     return result;
