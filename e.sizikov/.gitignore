@@ -16,3 +16,8 @@ ed
 lsa
 mysig
 conn
+server
+client
+client1
+client2
+*.sock
