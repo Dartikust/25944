@@ -143,7 +143,9 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Usage: %s [-h|--help]\n", argv[0]);
         return 1;
     }
-    if (setlocale(LC_CTYPE, "") == NULL) // берём кодировку и правила регистра из окружения
+    if (setlocale(LC_CTYPE, "") == NULL &&
+        setlocale(LC_CTYPE, "C.UTF-8") == NULL &&
+        setlocale(LC_CTYPE, "en_US.UTF-8") == NULL) // выбираем запасную UTF-8 локаль, если окружение не поддерживается
     {
         fprintf(stderr, "Cannot select the character locale from the environment.\n");
         return 1;
