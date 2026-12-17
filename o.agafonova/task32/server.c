@@ -16,7 +16,6 @@ enum { MAX_CLIENTS = 64, READ_SIZE = 7, COMPLETION_SIGNAL = SIGUSR1 };
 
 struct client {
     struct aiocb request;
-    FILE *text;
     unsigned char buffer[READ_SIZE];
     int client_id;
 };
@@ -42,38 +41,11 @@ static int queue_read(struct client *client)
     return -1;
 }
 
-static int print_text(FILE *text)
-{
-    unsigned char buffer[4096];
-    size_t count;
-
-    if (fseek(text, 0, SEEK_SET) != 0) {
-        perror("rewind client text");
-        return -1;
-    }
-
-    while ((count = fread(buffer, 1, sizeof(buffer), text)) > 0) {
-        if (write_all(STDOUT_FILENO, buffer, count) == -1) {
-            perror("write stdout");
-            return -1;
-        }
-    }
-    if (ferror(text)) {
-        perror("read client text");
-        return -1;
-    }
-    return 0;
-}
-
 static void finish_client(int slot, int error)
 {
     struct client *client = clients[slot];
 
     close(client->request.aio_fildes);
-    if (fclose(client->text) == EOF) {
-        perror("close client text");
-        error = 1;
-    }
     free(client);
     clients[slot] = NULL;
 
@@ -107,7 +79,7 @@ static void reap_read(int slot)
         return;
     }
     if (count == 0) {
-        finish_client(slot, print_text(client->text) == -1);
+        finish_client(slot, 0);
         return;
     }
 
@@ -124,8 +96,8 @@ static void reap_read(int slot)
         client->buffer[i] = (unsigned char)toupper(client->buffer[i]);
     }
     size_t length = (size_t)count - start;
-    if (fwrite(client->buffer + start, 1, length, client->text) != length) {
-        perror("write client text");
+    if (write_all(STDOUT_FILENO, client->buffer + start, length) == -1) {
+        perror("write stdout");
         finish_client(slot, 1);
         return;
     }
@@ -192,15 +164,6 @@ static int start_client(int fd)
     if (active == MAX_CLIENTS) {
         (void)pthread_mutex_unlock(&lock);
         fprintf(stderr, "Слишком много клиентов.\n");
-        free(client);
-        close(fd);
-        return -1;
-    }
-
-    client->text = tmpfile();
-    if (client->text == NULL) {
-        perror("tmpfile");
-        (void)pthread_mutex_unlock(&lock);
         free(client);
         close(fd);
         return -1;
