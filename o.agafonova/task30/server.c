@@ -87,7 +87,6 @@ int main(int argc, char *argv[])
         goto cleanup;
     }
 
-    // Удаляем файл, который мог остаться после аварийного завершения.
     if (unlink(socket_path) == -1 && errno != ENOENT) {
         perror("unlink old socket");
         goto cleanup;

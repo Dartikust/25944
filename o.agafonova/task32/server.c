@@ -1,3 +1,6 @@
+#if defined(__sun)
+#define __EXTENSIONS__ 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include <aio.h>
@@ -9,11 +12,12 @@
 
 #include "socket_io.h"
 
-#define MAX_CLIENTS 64
+enum { MAX_CLIENTS = 64, READ_SIZE = 256, COMPLETION_SIGNAL = SIGUSR1 };
 
 struct client {
     struct aiocb request;
-    unsigned char buffer[1];
+    FILE *text;
+    unsigned char buffer[READ_SIZE];
     int client_id;
 };
 
@@ -31,11 +35,46 @@ static void stop_server(int signum)
     _exit(128 + signum);
 }
 
-// Вызывается только при захваченном mutex.
+static int queue_read(struct client *client)
+{
+    if (aio_read(&client->request) == 0) return 0;
+    perror("aio_read");
+    return -1;
+}
+
+static int print_text(FILE *text)
+{
+    unsigned char buffer[4096];
+    size_t count;
+
+    if (fseek(text, 0, SEEK_SET) != 0) {
+        perror("rewind client text");
+        return -1;
+    }
+
+    while ((count = fread(buffer, 1, sizeof(buffer), text)) > 0) {
+        if (write_all(STDOUT_FILENO, buffer, count) == -1) {
+            perror("write stdout");
+            return -1;
+        }
+    }
+    if (ferror(text)) {
+        perror("read client text");
+        return -1;
+    }
+    return 0;
+}
+
 static void finish_client(int slot, int error)
 {
-    close(clients[slot]->request.aio_fildes);
-    free(clients[slot]);
+    struct client *client = clients[slot];
+
+    close(client->request.aio_fildes);
+    if (fclose(client->text) == EOF) {
+        perror("close client text");
+        error = 1;
+    }
+    free(client);
     clients[slot] = NULL;
 
     if (error) failed = 1;
@@ -48,10 +87,19 @@ static void reap_read(int slot)
     struct client *client = clients[slot];
     int error = aio_error(&client->request);
     ssize_t count;
+    size_t start = 0;
 
     if (error == EINPROGRESS) return;
+    if (error == -1) {
+        perror("aio_error");
+        stop_server(SIGTERM);
+    }
 
     count = aio_return(&client->request);
+    if (error == EINTR) {
+        if (queue_read(client) == -1) finish_client(slot, 1);
+        return;
+    }
     if (error != 0 || count < 0) {
         if (error > 0) errno = error;
         perror("aio read");
@@ -59,33 +107,30 @@ static void reap_read(int slot)
         return;
     }
     if (count == 0) {
-        finish_client(slot, 0);
+        finish_client(slot, print_text(client->text) == -1);
         return;
     }
 
-    // В демо первый байт обозначает клиента и не выводится как текст.
     if (client->client_id == -1) {
         client->client_id = demo_id(client->buffer[0]);
         if (client->client_id != 0) {
             fprintf(stderr, "[AIO] Клиент %d подключён, сокет %d.\n",
                     client->client_id, client->request.aio_fildes);
-            count--;
+            start = 1;
         }
     }
 
-    if (count > 0) {
-        for (ssize_t i = 0; i < count; i++) {
-            client->buffer[i] = (unsigned char)toupper(client->buffer[i]);
-        }
-        if (write_all(STDOUT_FILENO, client->buffer, (size_t)count) == -1) {
-            perror("write stdout");
-            finish_client(slot, 1);
-            return;
-        }
+    for (size_t i = start; i < (size_t)count; i++) {
+        client->buffer[i] = (unsigned char)toupper(client->buffer[i]);
+    }
+    size_t length = (size_t)count - start;
+    if (fwrite(client->buffer + start, 1, length, client->text) != length) {
+        perror("write client text");
+        finish_client(slot, 1);
+        return;
     }
 
-    if (aio_read(&client->request) == -1) {
-        perror("aio_read");
+    if (queue_read(client) == -1) {
         finish_client(slot, 1);
     }
 }
@@ -104,7 +149,6 @@ static void *collect_reads(void *unused)
             stop_server(SIGTERM);
         }
 
-        // Обычные сигналы могут объединяться, поэтому проверяем все запросы.
         error = pthread_mutex_lock(&lock);
         if (error != 0) {
             errno = error;
@@ -153,6 +197,15 @@ static int start_client(int fd)
         return -1;
     }
 
+    client->text = tmpfile();
+    if (client->text == NULL) {
+        perror("tmpfile");
+        (void)pthread_mutex_unlock(&lock);
+        free(client);
+        close(fd);
+        return -1;
+    }
+
     while (clients[slot] != NULL) slot++;
     clients[slot] = client;
     active++;
@@ -161,14 +214,10 @@ static int start_client(int fd)
     client->request.aio_buf = client->buffer;
     client->request.aio_nbytes = sizeof(client->buffer);
     client->request.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
-    client->request.aio_sigevent.sigev_signo = SIGUSR1;
+    client->request.aio_sigevent.sigev_signo = COMPLETION_SIGNAL;
     client->client_id = -1;
 
-    fprintf(stderr,
-            "[AIO] Сокет %d: запускаем aio_read(), уведомление SIGUSR1.\n",
-            fd);
-    if (aio_read(&client->request) == -1) {
-        perror("aio_read");
+    if (queue_read(client) == -1) {
         finish_client(slot, 1);
         (void)pthread_mutex_unlock(&lock);
         return -1;
@@ -191,7 +240,7 @@ static int serve(int listener, int demo)
     int status;
 
     sigemptyset(&completions);
-    sigaddset(&completions, SIGUSR1);
+    sigaddset(&completions, COMPLETION_SIGNAL);
 
     error = pthread_sigmask(SIG_BLOCK, &completions, NULL);
     if (error == 0) error = pthread_create(&collector, NULL, collect_reads, NULL);

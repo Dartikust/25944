@@ -21,7 +21,6 @@ static void interrupt_input(int signum)
     input_interrupted = signum;
 }
 
-// Не передаём серверу escape-последовательности стрелок и служебных клавиш.
 static int skip_escape(enum escape_state *state, unsigned char key)
 {
     if (*state != TEXT && (key == '\n' || key == '\r' || key == 4 ||

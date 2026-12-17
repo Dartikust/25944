@@ -9,10 +9,14 @@
 
 #include "socket_io.h"
 
-#define MAX_CLIENTS 64
+enum { MAX_CLIENTS = 64, READ_SIZE = 256, OUTPUT_SLICE = 16 };
+
+struct chunk {
+    unsigned char data[READ_SIZE];
+    size_t length;
+};
 
 static const char *socket_path;
-static volatile sig_atomic_t stop_requested;
 
 static void stop_server(int signum)
 {
@@ -73,46 +77,56 @@ static int accept_client(int listener, struct pollfd *slot)
     return 1;
 }
 
-static int handle_client(struct pollfd *slot, int *client_id)
+static void read_client(struct pollfd *slot, int *client_id, struct chunk *chunk)
 {
-    unsigned char buffer[1];
-    ssize_t count;
+    ssize_t count = read(slot->fd, chunk->data, sizeof(chunk->data));
 
-    if (!(slot->revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-        return 0;
-    }
-
-    count = read(slot->fd, buffer, sizeof(buffer));
     if (count > 0) {
-        // В демо первый байт обозначает клиента и не выводится как текст.
         if (*client_id == -1) {
-            *client_id = demo_id(buffer[0]);
+            *client_id = demo_id(chunk->data[0]);
             if (*client_id != 0) {
                 fprintf(stderr, "[poll] Клиент %d подключён, сокет %d.\n",
                         *client_id, slot->fd);
                 count--;
+                memmove(chunk->data, chunk->data + 1, (size_t)count);
             }
-            if (count == 0) return 0;
         }
 
         for (ssize_t i = 0; i < count; i++) {
-            buffer[i] = (unsigned char)toupper(buffer[i]);
+            chunk->data[i] = (unsigned char)toupper(chunk->data[i]);
         }
-        if (write_all(STDOUT_FILENO, buffer, (size_t)count) == -1) {
-            perror("write stdout");
-            return -1;
-        }
-        return 0;
+        chunk->length = (size_t)count;
+        return;
     }
 
     if (count < 0) {
-        if (errno == EINTR) return 0;
-        if (would_block() && !(slot->revents & (POLLHUP | POLLERR))) return 0;
+        if (errno == EINTR) return;
+        if (would_block() && !(slot->revents & (POLLHUP | POLLERR))) return;
         if (!would_block()) perror("read socket");
     }
 
     close(slot->fd);
     slot->fd = -1;
+}
+
+static int print_chunks(const struct chunk *chunks, size_t count)
+{
+    for (size_t offset = 0; offset < READ_SIZE; offset += OUTPUT_SLICE) {
+        int wrote = 0;
+
+        for (size_t i = 0; i < count; i++) {
+            if (offset >= chunks[i].length) continue;
+
+            size_t length = chunks[i].length - offset;
+            if (length > OUTPUT_SLICE) length = OUTPUT_SLICE;
+            if (write_all(STDOUT_FILENO, chunks[i].data + offset, length) == -1) {
+                perror("write stdout");
+                return -1;
+            }
+            wrote = 1;
+        }
+        if (!wrote) break;
+    }
     return 0;
 }
 
@@ -120,6 +134,7 @@ static int serve(int listener, int demo)
 {
     struct pollfd fds[MAX_CLIENTS + 1];
     int client_ids[MAX_CLIENTS + 1];
+    struct chunk chunks[MAX_CLIENTS];
     int accepted = 0;
     int finished = 0;
     int status = EXIT_SUCCESS;
@@ -130,8 +145,9 @@ static int serve(int listener, int demo)
         client_ids[i] = -1;
     }
 
-    while (!stop_requested) {
+    for (;;) {
         int free_slot = 0;
+        size_t chunk_count = 0;
 
         for (int i = 1; i <= MAX_CLIENTS; i++) {
             if (fds[i].fd == -1) {
@@ -166,15 +182,17 @@ static int serve(int listener, int demo)
         }
 
         for (int i = 1; i <= MAX_CLIENTS; i++) {
-            if (fds[i].fd == -1) continue;
-            if (handle_client(&fds[i], &client_ids[i]) == -1) {
-                status = EXIT_FAILURE;
-                stop_requested = 1;
-                break;
-            }
+            if (fds[i].fd == -1 || fds[i].revents == 0) continue;
+            chunks[chunk_count].length = 0;
+            read_client(&fds[i], &client_ids[i], &chunks[chunk_count]);
+            if (chunks[chunk_count].length > 0) chunk_count++;
             if (demo && fds[i].fd == -1) finished++;
         }
 
+        if (print_chunks(chunks, chunk_count) == -1) {
+            status = EXIT_FAILURE;
+            break;
+        }
         if (demo && finished == 2) break;
     }
 
