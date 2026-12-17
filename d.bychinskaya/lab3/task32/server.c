@@ -1,171 +1,200 @@
-#include "../task30/common.h"
+#ifdef __sun
+#define __EXTENSIONS__
+#define _POSIX_PTHREAD_SEMANTICS
+#else
+#define _GNU_SOURCE
+#endif
 
-#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdio.h>
-#include <unistd.h>
+#include <stdbool.h>
+#include <stdlib.h>
 
 #ifdef __sun
+#include <stropts.h>
 #include <sys/ioctl.h>
-#include <sys/filio.h>
+#define IO_SIGNAL SIGPOLL
+#else
+#define IO_SIGNAL SIGIO
 #endif
 
-static int enable_sigio(int fd, int accepted)
+#include "client_output.h"
+
+#define MAX_CLIENTS 64
+#define BUF_SIZE 1024
+
+struct client {
+    int fd;
+    struct client_output output;
+};
+
+static struct client clients[MAX_CLIENTS];
+static unsigned long connection_count;
+
+static bool enable_async_io(int fd)
 {
-#ifdef __sun
-    int enabled = 1;
-#else
-    int flags;
-    (void)accepted;
-#endif
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1) {
+        perror("fcntl F_GETFL");
+        return false;
+    }
 
-    if (set_nonblocking(fd) == -1)
-    {
-        return -1;
-    }
-    if (fcntl(fd, F_SETOWN, (int)getpid()) == -1) // Направляем SIGIO процессу сервера.
-    {
-        perror("fcntl F_SETOWN");
-        return -1;
-    }
 #ifdef __sun
-    if (ioctl(fd, FIOASYNC, &enabled) == -1)
-    {
-        if (accepted && errno == EPIPE)
-        {
-            return 0; // клиент уже закрыл соединение, дочитаем данные и EOF
-        }
-        perror("ioctl FIOASYNC");
-        return -1;
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        perror("fcntl O_NONBLOCK");
+        return false;
+    }
+    if (ioctl(fd, I_SETSIG, S_INPUT | S_RDNORM | S_HANGUP) == -1) {
+        perror("ioctl I_SETSIG");
+        return false;
     }
 #else
-    flags = fcntl(fd, F_GETFL);
-    if (flags == -1 || fcntl(fd, F_SETFL, flags | O_ASYNC) == -1)
-    {
+    if (fcntl(fd, F_SETOWN, getpid()) == -1) {
+        perror("fcntl F_SETOWN");
+        return false;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_ASYNC) == -1) {
         perror("fcntl O_ASYNC");
-        return -1;
+        return false;
     }
 #endif
-    return 0;
+    return true;
+}
+
+static void close_client(struct client *client)
+{
+    finish_client_output(&client->output);
+    close(client->fd);
+    client->fd = -1;
+}
+
+static bool read_client(struct client *client)
+{
+    char buffer[BUF_SIZE];
+    ssize_t count;
+
+    do {
+        count = read(client->fd, buffer, sizeof(buffer));
+    } while (count < 0 && errno == EINTR);
+
+    if (count > 0) {
+        append_client_data(&client->output, buffer, (size_t)count);
+        return true;
+    }
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return false;
+    }
+    if (count < 0) {
+        perror("read socket");
+    }
+    close_client(client);
+    return false;
+}
+
+static void accept_clients(int listener)
+{
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                perror("accept");
+            }
+            return;
+        }
+
+        int slot = 0;
+        while (slot < MAX_CLIENTS && clients[slot].fd != -1) {
+            slot++;
+        }
+        if (slot == MAX_CLIENTS) {
+            fprintf(stderr, "Max clients reached, rejecting connection\n");
+            close(fd);
+        } else if (enable_async_io(fd)) {
+            clients[slot].fd = fd;
+            clients[slot].output.number = ++connection_count;
+        } else {
+            close(fd);
+        }
+    }
 }
 
 static int serve(int listener, const sigset_t *signals)
 {
-    struct client clients[CLIENT_LIMIT];
-    enum receive_result result;
-    int i;
-    int slot;
-    int fd;
-    int activity;
-    int received;
-
-    for (i = 0; i < CLIENT_LIMIT; i++)
-    {
-        clients[i].fd = -1;
-    }
-
-    for (;;)
-    {
-        activity = 0;
-        slot = -1;
-        for (i = 0; i < CLIENT_LIMIT; i++)
-        {
-            if (clients[i].fd == -1)
-            {
-                slot = i;
-            }
-        }
-        if (slot != -1)
-        {
-            fd = accept(listener, NULL, NULL);
-            if (fd >= 0)
-            {
-                if (enable_sigio(fd, 1) == -1)
-                {
-                    close(fd);
-                    return 1;
+    for (;;) {
+        /* A single I/O signal can represent activity on several sockets. */
+        bool read_data;
+        do {
+            accept_clients(listener);
+            read_data = false;
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                if (clients[i].fd != -1 && read_client(&clients[i])) {
+                    read_data = true;
                 }
-                clients[slot] = (struct client){.fd = fd};
-                activity = 1;
             }
-            else if (errno == EINTR || errno == ECONNABORTED)
-            {
-                activity = 1; // в очереди может быть следующее соединение
-            }
-            else if (errno != EAGAIN && errno != EWOULDBLOCK)
-            {
-                perror("accept");
-                return 1;
-            }
-        }
+        } while (read_data);
 
-        for (i = 0; i < CLIENT_LIMIT; i++)
-        {
-            if (clients[i].fd == -1)
-            {
-                continue;
-            }
-            result = receive_text(&clients[i]);
-            if (result == OUTPUT_ERROR)
-            {
-                return 1;
-            }
-            if (result == DISCONNECTED || result == RECEIVE_ERROR)
-            {
-                close(clients[i].fd);
-                clients[i].fd = -1;
-            }
-            if (result != WOULD_BLOCK)
-            {
-                activity = 1;
-            }
+        int received;
+        int error = sigwait(signals, &received);
+        if (error != 0) {
+            errno = error;
+            perror("sigwait");
+            return EXIT_FAILURE;
         }
-
-        if (!activity) // один SIGIO может соответствовать нескольким готовым сокетам
-        {
-            do
-            {
-                received = sigwaitinfo(signals, NULL); // забираем и сигнал, пришедший до ожидания
-            }
-            while (received == -1 && errno == EINTR);
-            if (received == -1)
-            {
-                perror("sigwaitinfo");
-                return 1;
-            }
+        if (received != IO_SIGNAL) {
+            return EXIT_SUCCESS;
         }
     }
 }
 
-int main(int argc, char *argv[])
+int main(void)
 {
-    struct sockaddr_un address;
+    signal(SIGTTOU, SIG_IGN);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].fd = -1;
+    }
+
     sigset_t signals;
-    int status = parse_address(argc, argv, &address);
-    int listener;
-
-    if (status <= 0)
-    {
-        return status != 0;
-    }
-    if (select_locale() == -1)
-    {
-        return 1;
-    }
     sigemptyset(&signals);
-    sigaddset(&signals, SIGIO);
-    if (sigprocmask(SIG_BLOCK, &signals, NULL) == -1) // SIGIO приходит в sigwaitinfo
-    {
+    sigaddset(&signals, IO_SIGNAL);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &signals, NULL) == -1) {
         perror("sigprocmask");
-        return 1;
+        return EXIT_FAILURE;
     }
 
-    listener = open_server(&address);
-    if (listener == -1)
-    {
-        return 1;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener == -1) {
+        perror("socket");
+        return EXIT_FAILURE;
     }
-    status = enable_sigio(listener, 0) == -1 ? 1 : serve(listener, &signals);
-    return close_server(listener) || status;
+
+    struct sockaddr_un address;
+    init_socket_address(&address);
+    unlink(SOCKET_PATH);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) == -1) {
+        perror("bind");
+        close(listener);
+        return EXIT_FAILURE;
+    }
+
+    int status = EXIT_FAILURE;
+    if (listen(listener, 16) == -1) {
+        perror("listen");
+    } else if (enable_async_io(listener)) {
+        fprintf(stderr, "Waiting for clients on %s (signal-driven I/O)\n", SOCKET_PATH);
+        status = serve(listener, &signals);
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].fd != -1) {
+            close_client(&clients[i]);
+        }
+    }
+    close(listener);
+    unlink(SOCKET_PATH);
+    return status;
 }

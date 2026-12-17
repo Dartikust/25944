@@ -1,19 +1,19 @@
-CC = cc
-CPPFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D__EXTENSIONS__
-CFLAGS = -O
-COMMON = ../task30/common.c
-HEADER = ../task30/common.h
-CLIENT = ../task30/client.c
+CC = gcc
+CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g
+LDLIBS = `if test "\`uname -s\`" = SunOS; then printf '%s' '-lsocket -lnsl'; fi`
 
-all: server client
+all: server client client1 client2
 
-server: server.c $(COMMON) $(HEADER)
-	libs=; if [ "$$(uname -s)" = SunOS ]; then libs="-lsocket -lnsl"; fi; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) server.c $(COMMON) -o server $$libs $(LDLIBS)
+server: server.c socket_io.h
+	$(CC) $(CFLAGS) server.c -o server $(LDLIBS)
 
-client: $(CLIENT) $(COMMON) $(HEADER)
-	libs=; if [ "$$(uname -s)" = SunOS ]; then libs="-lsocket -lnsl"; fi; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(CLIENT) $(COMMON) -o client $$libs $(LDLIBS)
+client: client.c socket_io.h terminal_input.h
+	$(CC) $(CFLAGS) client.c -o client $(LDLIBS)
 
-clean:
-	rm -f server client
+client1 client2: client
+	cp client $@
+
+.PHONY: demo
+demo: all
+	bash demo.sh
+

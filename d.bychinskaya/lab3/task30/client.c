@@ -1,65 +1,118 @@
-#include "common.h"
+#include "terminal_input.h"
 
-#include <errno.h>
-#include <stdio.h>
-#include <unistd.h>
-
-static int send_text(int fd)
+static int sendDemo(int connection)
 {
-    char buffer[BUFFER_SIZE];
-    ssize_t length;
+    static const char *const messages[] = {
+        "hello world\n",
+        "cat\n",
+        "dog\n",
+        "good morning\n",
+        "apple\n",
+        "banana\n",
+        "coffee\n",
+        "tea\n",
+        "sun\n",
+        "moon\n",
+        "red\n",
+        "green\n",
+        "blue\n",
+        "one two three\n",
+        "hello again\n",
+        "nice day\n",
+        "test 123\n",
+        "unix socket\n",
+        "thank you\n",
+        "goodbye\n"
+    };
 
-    for (;;)
-    {
-        length = read(STDIN_FILENO, buffer, sizeof(buffer)); // клавиатура или перенаправленный stdin
-        if (length == 0)
-        {
-            return 0;
+    for (size_t i = 0; i < sizeof(messages) / sizeof(messages[0]); i++) {
+        if (i > 0)
+            poll(NULL, 0, 500);
+
+        if (writeAll(connection, (const unsigned char *)messages[i],
+                     strlen(messages[i])) == -1) {
+            perror("write socket");
+            return EXIT_FAILURE;
         }
-        if (length == -1 && errno == EINTR)
-        {
-            continue;
+    }
+
+    return EXIT_SUCCESS;
+}
+
+static int sendInput(int connection)
+{
+    unsigned char buffer[4096];
+
+    for (;;) {
+        ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+
+        if (count == 0)
+            return EXIT_SUCCESS;
+
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+
+            perror("read stdin");
+            return EXIT_FAILURE;
         }
-        if (length == -1)
-        {
-            perror("stdin");
-            return 1;
-        }
-        if (write_all(fd, buffer, (size_t)length) == -1)
-        {
-            perror("send text");
-            return 1;
+
+        if (writeAll(connection, buffer, (size_t)count) == -1) {
+            perror("write socket");
+            return EXIT_FAILURE;
         }
     }
 }
 
 int main(int argc, char *argv[])
 {
+    int demo = argc > 1 && strcmp(argv[1], "--demo") == 0;
+    int pathIndex = demo ? 2 : 1;
+
+    if (argc > pathIndex + 1) {
+        fprintf(stderr, "usage: %s [--demo] [socket_path]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    const char *path = argc > pathIndex
+                     ? argv[pathIndex]
+                     : DEFAULT_SOCKET;
+
     struct sockaddr_un address;
-    int fd;
-    int status = parse_address(argc, argv, &address);
 
-    if (status <= 0)
-    {
-        return status != 0;
+    if (makeAddress(&address, path) == -1) {
+        perror("socket path");
+        return EXIT_FAILURE;
     }
-    fd = open_socket();
-    if (fd == -1)
-    {
-        return 1;
+
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        perror("signal");
+        return EXIT_FAILURE;
     }
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == -1) // Подключаемся по пути, заданному серверу.
-    {
+
+    int connection = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (connection == -1) {
+        perror("socket");
+        return EXIT_FAILURE;
+    }
+
+    sleep(1);
+
+    if (connect(connection, (struct sockaddr *)&address,
+                sizeof(address)) == -1) {
         perror("connect");
-        close(fd);
-        return 1;
+        close(connection);
+        return EXIT_FAILURE;
     }
 
-    status = send_text(fd);
-    if (close(fd) == -1) // закрытие соединения сообщает серверу конец текста
-    {
-        perror("close");
-        status = 1;
-    }
+    int status = demo ? sendDemo(connection) : EXIT_SUCCESS;
+
+    if (status == EXIT_SUCCESS)
+        status = isatty(STDIN_FILENO)
+               ? sendTerminalInput(connection)
+               : sendInput(connection);
+
+    close(connection);
     return status;
 }
