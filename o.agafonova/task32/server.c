@@ -12,7 +12,7 @@
 
 #include "socket_io.h"
 
-enum { MAX_CLIENTS = 64, READ_SIZE = 256, COMPLETION_SIGNAL = SIGUSR1 };
+enum { MAX_CLIENTS = 64, READ_SIZE = 7, COMPLETION_SIGNAL = SIGUSR1 };
 
 struct client {
     struct aiocb request;
