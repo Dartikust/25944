@@ -6,6 +6,23 @@
 /z5/z5
 /z6/z6
 /z7/z7
+/z9/z9
+/z9/z9_nowait
+/z10/z10
+/z11/z11
+/z17/z17
+/z18/z18
+/z21/z21
+/z25/z25
+/z30/client
+/z30/server
+/z31/client
+/z31/server
+/z32/client
+/z32/server
+z30.sock
+z31.sock
+z32.sock
 
 # Build artifacts
 *.o
