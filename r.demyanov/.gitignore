@@ -1,0 +1,23 @@
+# собранные программы
+task1/task1
+task2/task2
+task3/task3
+task4/task4
+task5/task5
+task6/task6
+task7/task7
+task9/main
+task10/main
+task17/main
+task18/main
+task21/main
+task25/main
+task30/server
+task30/client
+task30/task30.sock
+*.dSYM/
+*.o
+
+# служебные файлы
+.DS_Store
+.vscode/
