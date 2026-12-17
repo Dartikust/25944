@@ -1,10 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g
-SYSTEM = $(shell uname -s)
-
-ifeq ($(SYSTEM),SunOS)
-LDLIBS = -lsocket -lnsl
-endif
+LDLIBS = `if [ "$$(uname -s)" = SunOS ]; then printf '%s' '-lsocket -lnsl'; fi`
 
 .PHONY: all run demo clean
 

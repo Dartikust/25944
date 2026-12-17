@@ -1,13 +1,7 @@
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g
-SYSTEM = $(shell uname -s)
 THREAD_FLAGS = -pthread
-
-ifeq ($(SYSTEM),SunOS)
-LDLIBS = -lsocket -lnsl -lrt
-else ifeq ($(SYSTEM),Linux)
-LDLIBS = -lrt
-endif
+LDLIBS = `case "$$(uname -s)" in SunOS) printf '%s' '-lsocket -lnsl -lrt';; Linux) printf '%s' '-lrt';; esac`
 
 .PHONY: all run demo clean
 
