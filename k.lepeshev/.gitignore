@@ -2,6 +2,7 @@
 !*/
 !*.c
 !*.txt
+!*.sh
 !.gitignore
 !Makefile
 .vscode/
